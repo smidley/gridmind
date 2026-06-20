@@ -562,6 +562,313 @@ function AIProviderConfig() {
   )
 }
 
+/** Inline component for utility TOU / flat rate configuration */
+interface TariffPeriod {
+  name: string
+  rate: number
+  export_rate: number
+  start_hour: number
+  end_hour: number
+  days: number[]
+}
+
+const TARIFF_ALL_DAYS = [0, 1, 2, 3, 4, 5, 6]
+const TARIFF_WEEKDAYS = [0, 1, 2, 3, 4]
+const TARIFF_WEEKENDS = [5, 6]
+const TARIFF_DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+
+const TARIFF_DEFAULT_PERIODS: TariffPeriod[] = [
+  { name: 'off_peak', rate: 0.12, export_rate: 0.05, start_hour: 21, end_hour: 7, days: TARIFF_ALL_DAYS },
+  { name: 'on_peak', rate: 0.40, export_rate: 0.10, start_hour: 16, end_hour: 21, days: TARIFF_WEEKDAYS },
+  { name: 'partial_peak', rate: 0.20, export_rate: 0.08, start_hour: 7, end_hour: 16, days: TARIFF_WEEKDAYS },
+]
+
+const TARIFF_PERIOD_COLORS: Record<string, string> = {
+  off_peak: 'bg-emerald-500/15 border-emerald-500/30',
+  partial_peak: 'bg-amber-500/15 border-amber-500/30',
+  on_peak: 'bg-red-500/15 border-red-500/30',
+}
+
+function hour12To24(h12: number, ampm: string): number {
+  if (ampm === 'AM') return h12 === 12 ? 0 : h12
+  return h12 === 12 ? 12 : h12 + 12
+}
+
+function TariffConfig() {
+  const { data: tariff, refetch } = useApi<any>('/settings/tariff')
+  const [editing, setEditing] = useState(false)
+  const [rateType, setRateType] = useState<'flat' | 'tou'>('tou')
+  const [flatRate, setFlatRate] = useState(0.15)
+  const [flatExport, setFlatExport] = useState(0.05)
+  const [utility, setUtility] = useState('')
+  const [planName, setPlanName] = useState('')
+  const [periods, setPeriods] = useState<TariffPeriod[]>(TARIFF_DEFAULT_PERIODS)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [success, setSuccess] = useState('')
+
+  useEffect(() => {
+    if (tariff?.configured) {
+      setUtility(tariff.utility_name || tariff.utility || '')
+      setPlanName(tariff.plan_name || '')
+      if (tariff.rate_type === 'flat' || tariff.plan_name === 'Flat Rate') {
+        setRateType('flat')
+        const p = tariff.periods?.[0]
+        if (p) {
+          setFlatRate(p.rate || 0.15)
+          setFlatExport(p.export_rate || p.sell_rate || 0.05)
+        }
+      } else if (tariff.periods?.length) {
+        setRateType('tou')
+        setPeriods(tariff.periods.map((p: any) => ({
+          name: p.name || 'off_peak',
+          rate: p.rate || 0,
+          export_rate: p.export_rate || p.sell_rate || 0,
+          start_hour: p.start_hour || 0,
+          end_hour: p.end_hour || 0,
+          days: p.days || TARIFF_ALL_DAYS,
+        })))
+      }
+    }
+  }, [tariff])
+
+  const updatePeriod = (idx: number, updates: Partial<TariffPeriod>) => {
+    setPeriods(prev => prev.map((p, i) => i === idx ? { ...p, ...updates } : p))
+  }
+
+  const toggleDay = (idx: number, day: number) => {
+    setPeriods(prev => prev.map((p, i) => {
+      if (i !== idx) return p
+      const days = p.days.includes(day) ? p.days.filter(d => d !== day) : [...p.days, day].sort()
+      return { ...p, days }
+    }))
+  }
+
+  const setDayPreset = (idx: number, preset: 'all' | 'weekdays' | 'weekends') => {
+    const days = preset === 'all' ? TARIFF_ALL_DAYS : preset === 'weekdays' ? TARIFF_WEEKDAYS : TARIFF_WEEKENDS
+    updatePeriod(idx, { days: [...days] })
+  }
+
+  const addPeriod = () => {
+    setPeriods(prev => [...prev, { name: 'off_peak', rate: 0.10, export_rate: 0.05, start_hour: 0, end_hour: 6, days: [...TARIFF_ALL_DAYS] }])
+  }
+
+  const removePeriod = (idx: number) => {
+    if (periods.length <= 1) return
+    setPeriods(prev => prev.filter((_, i) => i !== idx))
+  }
+
+  const save = async () => {
+    setSaving(true); setError(''); setSuccess('')
+    try {
+      const payload: any = {
+        utility_name: utility,
+        plan_name: rateType === 'flat' ? (planName || 'Flat Rate') : planName,
+        rate_type: rateType,
+      }
+      if (rateType === 'flat') {
+        payload.periods = [{
+          name: 'flat', rate: Number(flatRate), export_rate: Number(flatExport),
+          sell_rate: Number(flatExport), start_hour: 0, end_hour: 24, days: TARIFF_ALL_DAYS,
+        }]
+      } else {
+        payload.periods = periods.map(p => ({
+          name: p.name, rate: Number(p.rate), export_rate: Number(p.export_rate),
+          sell_rate: Number(p.export_rate), start_hour: Number(p.start_hour),
+          end_hour: Number(p.end_hour), days: p.days,
+        }))
+      }
+      await apiFetch('/settings/tariff', { method: 'POST', body: JSON.stringify(payload) })
+      setSuccess('Rates saved')
+      setEditing(false)
+      refetch()
+    } catch (e: any) { setError(e.message) }
+    finally { setSaving(false) }
+  }
+
+  // Configured summary view (collapsed)
+  if (tariff?.configured && !editing) {
+    const isFlat = tariff.rate_type === 'flat' || tariff.plan_name === 'Flat Rate'
+    const flatP = isFlat && tariff.periods?.[0]
+    return (
+      <div className="space-y-3">
+        <div className="flex items-center gap-2 p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20">
+          <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+          <div className="flex-1">
+            <p className="text-sm font-medium text-emerald-400">
+              Rates configured{tariff.utility_name ? ` · ${tariff.utility_name}` : ''}{tariff.plan_name ? ` — ${tariff.plan_name}` : ''}
+            </p>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {isFlat && flatP
+                ? `Flat rate: $${Number(flatP.rate).toFixed(4)}/kWh buy · $${Number(flatP.export_rate || flatP.sell_rate || 0).toFixed(4)}/kWh sell`
+                : `${(tariff.periods || []).length} TOU period${(tariff.periods || []).length === 1 ? '' : 's'} configured`}
+            </p>
+          </div>
+        </div>
+        <button onClick={() => setEditing(true)} className="text-sm text-blue-500 hover:underline">Edit rates</button>
+        {success && <p className="text-xs text-emerald-400">{success}</p>}
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-4">
+      {!tariff?.configured && (
+        <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/20 text-sm text-amber-600 dark:text-amber-400">
+          No rate schedule configured. Enter your utility rates so GridMind Optimize can target your real peak hours.
+        </div>
+      )}
+
+      {/* Rate type toggle */}
+      <div>
+        <label className="text-xs text-slate-500 mb-2 block">Rate Structure</label>
+        <div className="flex gap-2">
+          <button onClick={() => setRateType('flat')}
+            className={`flex-1 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+              rateType === 'flat' ? 'bg-blue-600 text-white' : 'bg-slate-200/80 text-slate-500 hover:bg-slate-300/80 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700'
+            }`}>Flat Rate</button>
+          <button onClick={() => setRateType('tou')}
+            className={`flex-1 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+              rateType === 'tou' ? 'bg-blue-600 text-white' : 'bg-slate-200/80 text-slate-500 hover:bg-slate-300/80 dark:bg-slate-800 dark:text-slate-400 dark:hover:bg-slate-700'
+            }`}>Time-of-Use (TOU)</button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <div>
+          <label className="text-xs text-slate-500 mb-1 block">Utility Company</label>
+          <input value={utility} onChange={e => setUtility(e.target.value)} placeholder="e.g. Pacific Gas & Electric" className="input w-full text-sm" />
+        </div>
+        <div>
+          <label className="text-xs text-slate-500 mb-1 block">Plan Name</label>
+          <input value={planName} onChange={e => setPlanName(e.target.value)} placeholder={rateType === 'flat' ? 'e.g. Standard Residential' : 'e.g. EV2-A'} className="input w-full text-sm" />
+        </div>
+      </div>
+
+      {/* Flat Rate */}
+      {rateType === 'flat' && (
+        <div className="rounded-xl border border-blue-500/20 bg-blue-500/5 p-4">
+          <p className="text-xs text-slate-500 mb-3">Single rate for all hours, all days.</p>
+          <div className="grid grid-cols-2 gap-4">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-slate-500">Buy $</span>
+              <input type="number" step={0.001} min={0} value={flatRate}
+                onChange={e => setFlatRate(parseFloat(e.target.value) || 0)} className="input text-sm w-24" />
+              <span className="text-[10px] text-slate-400">/kWh</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-slate-500">Sell $</span>
+              <input type="number" step={0.001} min={0} value={flatExport}
+                onChange={e => setFlatExport(parseFloat(e.target.value) || 0)} className="input text-sm w-24" />
+              <span className="text-[10px] text-slate-400">/kWh</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TOU periods */}
+      {rateType === 'tou' && (
+        <div>
+          <label className="text-xs text-slate-500 mb-2 block">Rate Periods</label>
+          <div className="space-y-3">
+            {periods.map((p, i) => (
+              <div key={i} className={`rounded-xl border p-4 ${TARIFF_PERIOD_COLORS[p.name] || 'bg-slate-100 dark:bg-slate-800/50 border-slate-300 dark:border-slate-700'}`}>
+                <div className="flex items-center justify-between mb-3">
+                  <select value={p.name} onChange={e => updatePeriod(i, { name: e.target.value })}
+                    className="bg-transparent border-0 font-semibold text-sm focus:outline-none cursor-pointer">
+                    <option value="off_peak">Off-Peak</option>
+                    <option value="partial_peak">Mid-Peak</option>
+                    <option value="on_peak">Peak</option>
+                  </select>
+                  {periods.length > 1 && (
+                    <button onClick={() => removePeriod(i)} className="text-red-400 hover:text-red-500 p-1" title="Remove period"><Trash2 className="w-3.5 h-3.5" /></button>
+                  )}
+                </div>
+
+                {/* Time range */}
+                <div className="flex items-center gap-2 mb-3 flex-wrap">
+                  <span className="text-xs text-slate-500 w-12">Hours</span>
+                  <select value={p.start_hour % 12 || 12} onChange={e => {
+                    const h12 = parseInt(e.target.value)
+                    updatePeriod(i, { start_hour: hour12To24(h12, p.start_hour < 12 ? 'AM' : 'PM') })
+                  }} className="select text-sm w-16">
+                    {[12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(h => <option key={h} value={h}>{h}</option>)}
+                  </select>
+                  <select value={p.start_hour < 12 ? 'AM' : 'PM'} onChange={e => {
+                    const h12 = p.start_hour % 12 || 12
+                    updatePeriod(i, { start_hour: hour12To24(h12, e.target.value) })
+                  }} className="select text-xs w-16">
+                    <option value="AM">AM</option><option value="PM">PM</option>
+                  </select>
+                  <span className="text-xs text-slate-400">to</span>
+                  <select value={p.end_hour % 12 || 12} onChange={e => {
+                    const h12 = parseInt(e.target.value)
+                    updatePeriod(i, { end_hour: hour12To24(h12, p.end_hour < 12 || p.end_hour === 24 ? 'AM' : 'PM') })
+                  }} className="select text-sm w-16">
+                    {[12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(h => <option key={h} value={h}>{h}</option>)}
+                  </select>
+                  <select value={(p.end_hour < 12 || p.end_hour === 24) ? 'AM' : 'PM'} onChange={e => {
+                    const h12 = p.end_hour % 12 || 12
+                    updatePeriod(i, { end_hour: hour12To24(h12, e.target.value) })
+                  }} className="select text-xs w-16">
+                    <option value="AM">AM</option><option value="PM">PM</option>
+                  </select>
+                </div>
+
+                {/* Days */}
+                <div className="flex items-center gap-2 mb-3 flex-wrap">
+                  <span className="text-xs text-slate-500 w-12">Days</span>
+                  <div className="flex gap-1">
+                    {TARIFF_DAY_LABELS.map((label, d) => (
+                      <button key={d} onClick={() => toggleDay(i, d)}
+                        className={`w-8 h-7 rounded text-[10px] font-semibold transition-colors ${
+                          p.days.includes(d) ? 'bg-blue-500 text-white' : 'bg-slate-200 dark:bg-slate-700 text-slate-500'
+                        }`}>{label.charAt(0)}</button>
+                    ))}
+                  </div>
+                  <div className="flex gap-1 ml-1">
+                    <button onClick={() => setDayPreset(i, 'all')} className="text-[10px] text-blue-500 hover:underline">All</button>
+                    <button onClick={() => setDayPreset(i, 'weekdays')} className="text-[10px] text-blue-500 hover:underline">Wkd</button>
+                    <button onClick={() => setDayPreset(i, 'weekends')} className="text-[10px] text-blue-500 hover:underline">Wke</button>
+                  </div>
+                </div>
+
+                {/* Rates */}
+                <div className="flex items-center gap-4 flex-wrap">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs text-slate-500">Buy $</span>
+                    <input type="number" step={0.001} min={0} value={p.rate}
+                      onChange={e => updatePeriod(i, { rate: parseFloat(e.target.value) || 0 })} className="input text-sm w-24" />
+                    <span className="text-[10px] text-slate-400">/kWh</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs text-slate-500">Sell $</span>
+                    <input type="number" step={0.001} min={0} value={p.export_rate}
+                      onChange={e => updatePeriod(i, { export_rate: parseFloat(e.target.value) || 0 })} className="input text-sm w-24" />
+                    <span className="text-[10px] text-slate-400">/kWh</span>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+          <button onClick={addPeriod} className="mt-2 flex items-center gap-1 text-xs text-blue-500 hover:underline"><Plus className="w-3 h-3" /> Add another period</button>
+        </div>
+      )}
+
+      <div className="flex items-center gap-2 pt-2">
+        <button onClick={save} disabled={saving} className="btn-primary text-sm px-5">
+          {saving ? 'Saving...' : 'Save Rates'}
+        </button>
+        {editing && (
+          <button onClick={() => setEditing(false)} className="text-sm text-slate-500 hover:text-slate-700 dark:hover:text-slate-300">Cancel</button>
+        )}
+        {error && <span className="text-xs text-red-400">{error}</span>}
+        {success && <span className="text-xs text-emerald-400">{success}</span>}
+      </div>
+    </div>
+  )
+}
+
 export default function SettingsPage() {
   const { data: modeStatus } = useApi<any>('/mode-status')
   const { data: setupStatus, refetch: refetchSetup } = useApi<any>('/settings/setup/status')
@@ -1479,6 +1786,21 @@ export default function SettingsPage() {
               optimizeEnabled ? 'Disable GridMind Optimize' :
               <span className="flex items-center justify-center gap-2"><Zap className="w-4 h-4" /> Enable GridMind Optimize</span>}
           </button>
+        </div>
+      )}
+
+      {/* Utility Rates (TOU) */}
+      {authStatus?.authenticated && (
+        <div className="card">
+          <div className="flex items-center gap-2 mb-2">
+            <Zap className="w-4.5 h-4.5 text-amber-400" />
+            <h3 className="font-semibold">Utility Rates (TOU)</h3>
+          </div>
+          <p className="text-xs text-slate-500 mb-4">
+            Configure your utility's flat or time-of-use rate plan. GridMind Optimize uses these periods to
+            target your real peak window; without a plan it falls back to the manual Peak Start/End hours above.
+          </p>
+          <TariffConfig />
         </div>
       )}
 

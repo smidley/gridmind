@@ -28,13 +28,14 @@ async def evaluate_rule(
     if last and (now - last).total_seconds() < COOLDOWN_SECONDS:
         return False
 
-    # Evaluate trigger
-    triggered = _evaluate_trigger(rule.trigger_type, rule.trigger_config, status, now)
+    # Evaluate triggers (compound AND/OR, with legacy single-trigger fallback)
+    triggers = _resolve_triggers(rule)
+    logic = (getattr(rule, "trigger_logic", None) or "AND").upper()
 
-    if not triggered:
+    if not _evaluate_triggers(triggers, logic, status, now):
         return False
 
-    # Evaluate additional conditions (all must pass)
+    # Evaluate additional conditions (always AND-only "IF" filter; all must pass)
     if rule.conditions:
         for condition in rule.conditions:
             if not _evaluate_condition(condition, status, now):
@@ -45,6 +46,44 @@ async def evaluate_rule(
     _recently_triggered[rule.id] = now
 
     return True
+
+
+def _resolve_triggers(rule: AutomationRule) -> list[dict]:
+    """Return the rule's trigger list.
+
+    Prefers the compound ``triggers`` list when present; otherwise synthesizes
+    a single-element list from the legacy ``trigger_type``/``trigger_config``
+    pair so old single-trigger rules behave exactly as before.
+    """
+    triggers = getattr(rule, "triggers", None)
+    if triggers:
+        return triggers
+    return [{"type": rule.trigger_type, "config": rule.trigger_config or {}}]
+
+
+def _evaluate_triggers(
+    triggers: list[dict],
+    logic: str,
+    status: PowerwallStatus,
+    now: datetime,
+) -> bool:
+    """Evaluate a list of triggers combined with AND/OR logic.
+
+    AND (default) = every trigger must pass. OR = any trigger passes. An empty
+    trigger list never fires.
+    """
+    if not triggers:
+        return False
+
+    results = (
+        _evaluate_trigger(t.get("type", ""), t.get("config") or {}, status, now)
+        for t in triggers
+    )
+
+    if logic == "OR":
+        return any(results)
+    # Default to AND for any unrecognized logic value.
+    return all(results)
 
 
 def _evaluate_trigger(

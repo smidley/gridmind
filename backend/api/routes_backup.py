@@ -54,9 +54,12 @@ async def export_backup():
                 zip_file.write(token_path, arcname="tesla_tokens.json")
                 logger.info("Added Tesla tokens to backup")
             
-            # Add metadata file
+            # Add metadata file. backup_date is for human display in the
+            # exported archive, so render it in the user's local time (#57).
+            from services import setup_store
+            from services.datetime_utils import get_local_now
             metadata = {
-                "backup_date": datetime.utcnow().isoformat(),
+                "backup_date": get_local_now(setup_store.get_timezone()).isoformat(),
                 "app_version": settings.app_version,
                 "files_included": []
             }

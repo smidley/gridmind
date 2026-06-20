@@ -1,11 +1,12 @@
 """Periodic data collector - polls Powerwall status and stores in database."""
 
 import logging
-from datetime import datetime, date
 
 from sqlalchemy import select, func
 
 from database import async_session, EnergyReading, DailyEnergySummary
+from services import setup_store
+from services.datetime_utils import get_local_now, local_start_of_day_utc_naive
 from tesla.client import tesla_client, TeslaAuthError, TeslaAPIError
 from tesla.commands import get_live_status
 from tesla.models import PowerwallStatus
@@ -88,11 +89,16 @@ async def collect_data():
 
 async def update_daily_summary():
     """Update the daily energy summary from readings. Run once per hour."""
-    today = date.today().isoformat()
+    # Use the user's local timezone for the day boundary so summaries roll
+    # over at local midnight (issue #57), not UTC midnight. Readings are
+    # stored as naive UTC, so the local start-of-day must be converted back to
+    # naive UTC for the comparison.
+    tz_name = setup_store.get_timezone()
+    today = get_local_now(tz_name).date().isoformat()
+    start_of_day = local_start_of_day_utc_naive(tz_name)
 
     async with async_session() as session:
-        # Get today's readings
-        start_of_day = datetime.combine(date.today(), datetime.min.time())
+        # Get today's readings (timestamps are naive UTC)
         result = await session.execute(
             select(EnergyReading).where(EnergyReading.timestamp >= start_of_day)
         )

@@ -239,13 +239,20 @@ async def app_auth_login(data: LoginRequest, request: Request, response: Respons
 
     _clear_attempts(client_ip)
     token = create_session_token(data.username)
+    # Only mark the cookie Secure when the request actually arrived over HTTPS.
+    # Many self-hosters run GridMind over plain HTTP (bare or behind a reverse
+    # proxy). A Secure cookie is silently dropped by the browser on HTTP, so the
+    # session never sticks and every subsequent write 401s. Honor the
+    # X-Forwarded-Proto header set by reverse proxies that terminate TLS.
+    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
+    is_https = forwarded_proto == "https" or request.url.scheme == "https"
     response.set_cookie(
         key="gridmind_session",
         value=token,
         httponly=True,
         samesite="lax",
         max_age=60 * 60 * 24 * 30,  # 30 days
-        secure=not settings.debug,  # Secure in production (HTTPS via reverse proxy)
+        secure=is_https,  # Secure only over HTTPS so HTTP self-hosters aren't dropped
     )
 
     return {"status": "ok", "username": data.username}

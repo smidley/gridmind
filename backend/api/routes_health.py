@@ -1,14 +1,16 @@
 """Battery health monitoring routes — diagnostics, alerts, connectivity."""
 
 import logging
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, HTTPException
 from sqlalchemy import select, func, and_
 
 from database import async_session, EnergyReading, DailyEnergySummary
 from tesla.client import tesla_client, TeslaAPIError
+from services import setup_store
 from services.collector import get_latest_status
+from services.datetime_utils import get_local_now, local_now_to_utc_naive
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +145,9 @@ async def powerwall_throughput(days: int = 30):
     days = min(days, 365)
 
     async with async_session() as session:
-        since = date.today() - timedelta(days=days)
+        # DailyEnergySummary.date is keyed on local day; derive the floor from
+        # local time so the window lines up with the summaries (#57).
+        since = get_local_now(setup_store.get_timezone()).date() - timedelta(days=days)
         result = await session.execute(
             select(DailyEnergySummary)
             .where(DailyEnergySummary.date >= since.isoformat())
@@ -220,7 +224,9 @@ async def powerwall_alerts():
     """Detect health alerts from recent readings — grid outages, low SOC events, connectivity issues."""
 
     alerts = []
-    now = datetime.utcnow()
+    # Readings store naive UTC; anchor "now" via the shared tz helper so the
+    # 7-day window derivation goes through one path (issue #57).
+    now = local_now_to_utc_naive(setup_store.get_timezone())
 
     async with async_session() as session:
         # Check last 7 days of readings for anomalies

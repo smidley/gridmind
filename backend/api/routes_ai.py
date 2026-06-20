@@ -2,7 +2,7 @@
 
 import logging
 import json
-from datetime import datetime, timedelta, date
+from datetime import timedelta
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from database import async_session, EnergyReading, DailyEnergySummary
 from services import setup_store
+from services.datetime_utils import get_local_now, local_now_to_utc_naive
 from services.ai_insights import (
     generate_insights, detect_anomalies, estimate_monthly_bill,
     is_configured, get_provider_info, PROVIDERS, _get_ai_client,
@@ -98,7 +99,9 @@ async def ai_insights():
         return {"insights": [], "error": "AI provider not configured. Add an API key in Settings."}
 
     async with async_session() as session:
-        since = (date.today() - timedelta(days=7)).isoformat()
+        # DailyEnergySummary.date is a local-day string; anchor the floor in
+        # local time too so it lines up with how summaries are keyed (#57).
+        since = (get_local_now(setup_store.get_timezone()).date() - timedelta(days=7)).isoformat()
         result = await session.execute(
             select(DailyEnergySummary)
             .where(DailyEnergySummary.date >= since)
@@ -150,7 +153,11 @@ async def ai_anomalies():
         return {"anomalies": [], "error": "AI provider not configured. Add an API key in Settings."}
 
     async with async_session() as session:
-        since = datetime.utcnow() - timedelta(hours=24)
+        # Readings store naive UTC; anchor the 24h window and the daily-summary
+        # date floor in the user's local time (issue #57). "since" stays a 24h
+        # rolling window, just routed through the shared tz helper.
+        tz_name = setup_store.get_timezone()
+        since = local_now_to_utc_naive(tz_name) - timedelta(hours=24)
         result = await session.execute(
             select(EnergyReading)
             .where(EnergyReading.timestamp >= since)
@@ -158,7 +165,7 @@ async def ai_anomalies():
         )
         readings_raw = result.scalars().all()
 
-        since_days = (date.today() - timedelta(days=30)).isoformat()
+        since_days = (get_local_now(tz_name).date() - timedelta(days=30)).isoformat()
         result = await session.execute(
             select(DailyEnergySummary)
             .where(DailyEnergySummary.date >= since_days)
@@ -209,8 +216,9 @@ async def ai_bill_estimate():
     if not is_configured():
         return {"error": "AI provider not configured. Add an API key in Settings."}
 
-    # Get this month's daily summaries
-    today = date.today()
+    # Get this month's daily summaries. DailyEnergySummary.date is keyed on the
+    # local day, so derive "this month" from local time too (#57).
+    today = get_local_now(setup_store.get_timezone()).date()
     month_start = today.replace(day=1).isoformat()
 
     async with async_session() as session:
