@@ -1,6 +1,7 @@
 """Tesla Fleet API client with OAuth token management."""
 
 import json
+import re
 import time
 import logging
 from pathlib import Path
@@ -9,10 +10,17 @@ from urllib.parse import urlencode
 
 import httpx
 
-from config import settings
+from config import Settings, settings
 from services import setup_store
 
 logger = logging.getLogger(__name__)
+
+# Tesla Fleet API regional endpoints look like:
+#   https://fleet-api.prd.na.vn.cloud.tesla.com   (North America)
+#   https://fleet-api.prd.eu.vn.cloud.tesla.com   (Europe / UK)
+# On a region mismatch Tesla replies HTTP 421 with the correct regional base
+# URL in the body. This pattern extracts it so we can re-point the client.
+_REGION_BASE_URL_RE = re.compile(r"https://fleet-api\.prd\.[a-z]+\.vn\.cloud\.tesla\.com")
 
 
 class TeslaAuthError(Exception):
@@ -38,6 +46,10 @@ class TeslaFleetClient:
         self._token_expiry: float = 0
         self._energy_site_id: Optional[str] = None
         self._http_client: Optional[httpx.AsyncClient] = None
+        # Regional Fleet API base URL. Defaults to the configured base (NA), but
+        # is updated from a 421 region-redirect and persisted so EU/UK/APAC
+        # accounts keep talking to the right datacenter across restarts.
+        self._api_base_url: str = settings.tesla_api_base_url
         self._load_tokens()
 
     def _load_tokens(self):
@@ -50,6 +62,10 @@ class TeslaFleetClient:
                 self._refresh_token = data.get("refresh_token")
                 self._token_expiry = data.get("token_expiry", 0)
                 self._energy_site_id = data.get("energy_site_id")
+                # Restore the previously-discovered regional base URL, if any.
+                saved_base = data.get("api_base_url")
+                if saved_base:
+                    self._api_base_url = saved_base
                 logger.info("Loaded Tesla tokens from %s", token_file)
             except (json.JSONDecodeError, KeyError) as e:
                 logger.warning("Failed to load tokens: %s", e)
@@ -60,6 +76,13 @@ class TeslaFleetClient:
             self._refresh_token = settings.tesla_refresh_token
         if settings.tesla_energy_site_id:
             self._energy_site_id = settings.tesla_energy_site_id
+        # An explicit GRIDMIND_TESLA_API_BASE_URL override always wins (escape
+        # hatch). Pydantic only reports a non-default value when it differs from
+        # the NA default, so honoring it here keeps it authoritative over any
+        # base URL persisted from a prior 421 redirect.
+        env_base = settings.tesla_api_base_url
+        if env_base and env_base != Settings.model_fields["tesla_api_base_url"].default:
+            self._api_base_url = env_base
 
     def _save_tokens(self):
         """Persist tokens to disk."""
@@ -70,6 +93,7 @@ class TeslaFleetClient:
             "refresh_token": self._refresh_token,
             "token_expiry": self._token_expiry,
             "energy_site_id": self._energy_site_id,
+            "api_base_url": self._api_base_url,
         }
         token_file.write_text(json.dumps(data, indent=2))
         logger.info("Saved Tesla tokens to %s", token_file)
@@ -89,13 +113,27 @@ class TeslaFleetClient:
         self._save_tokens()
 
     async def get_http_client(self) -> httpx.AsyncClient:
-        """Get or create an async HTTP client."""
+        """Get or create an async HTTP client bound to the current region."""
         if self._http_client is None or self._http_client.is_closed:
             self._http_client = httpx.AsyncClient(
-                base_url=settings.tesla_api_base_url,
+                base_url=self._api_base_url,
                 timeout=30.0,
             )
         return self._http_client
+
+    async def _switch_region(self, new_base_url: str):
+        """Re-point the HTTP client at a new regional base URL and persist it."""
+        if new_base_url == self._api_base_url:
+            return
+        logger.info(
+            "Tesla 421 region redirect: switching base URL from %s to %s",
+            self._api_base_url, new_base_url,
+        )
+        self._api_base_url = new_base_url
+        if self._http_client and not self._http_client.is_closed:
+            await self._http_client.aclose()
+        self._http_client = None  # recreated lazily by get_http_client()
+        self._save_tokens()
 
     async def close(self):
         """Close the HTTP client."""
@@ -188,6 +226,8 @@ class TeslaFleetClient:
 
         Handles:
           - 401: refresh token and retry (up to 2 attempts)
+          - 421: region mismatch — re-point client at the correct regional
+            endpoint (from the response body) and retry once
           - 429: rate limited — exponential backoff and retry
           - 503: service unavailable — backoff and retry
         """
@@ -226,6 +266,20 @@ class TeslaFleetClient:
             raise TeslaAPIError(
                 f"Authentication failed after {_retry_count + 1} attempts: {response.text}",
                 status_code=401,
+            )
+
+        # 421 Misdirected Request — Tesla account lives in another region.
+        # The response body carries the correct regional base URL; switch to it
+        # and retry once. Guard with _retry_count to avoid an infinite loop if
+        # the new endpoint also returns 421.
+        if response.status_code == 421 and _retry_count < 1:
+            match = _REGION_BASE_URL_RE.search(response.text)
+            if match:
+                await self._switch_region(match.group(0))
+                return await self._request(method, endpoint, _retry_count=_retry_count + 1, **kwargs)
+            logger.warning(
+                "Got 421 on %s but could not find a regional base URL in response: %s",
+                endpoint, response.text[:300],
             )
 
         # 429 Rate Limited / 503 Service Unavailable — backoff and retry

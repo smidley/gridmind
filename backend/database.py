@@ -87,6 +87,9 @@ class AutomationRule(Base):
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
 
     # Trigger configuration
+    # Legacy single-trigger columns — kept for backward compatibility. A rule
+    # created before compound triggers (or via the legacy single-trigger UI)
+    # stores its sole trigger here.
     trigger_type = Column(String(50), nullable=False)
     # "time" | "soc" | "load" | "grid_status" | "solar_forecast"
     trigger_config = Column(JSON, nullable=False)
@@ -96,7 +99,17 @@ class AutomationRule(Base):
     # load: {"operator": ">=", "value": 5000}  # watts
     # grid_status: {"status": "islanded"}
 
-    # Conditions (optional additional checks)
+    # Compound triggers (#55): a list of {"type", "config"} trigger dicts
+    # combined with trigger_logic. When null/empty, the engine falls back to
+    # the legacy trigger_type/trigger_config pair above.
+    # e.g. [{"type": "soc", "config": {"operator": "<=", "value": 20}},
+    #       {"type": "time", "config": {"time": "14:00"}}]
+    triggers = Column(JSON, nullable=True)
+    # "AND" = every trigger must pass; "OR" = any trigger passes.
+    trigger_logic = Column(String(8), nullable=True, default="AND")
+
+    # Conditions (optional additional "IF" filter, always AND-only). Applied
+    # after the triggers are satisfied; every condition must pass.
     conditions = Column(JSON, nullable=True)
     # e.g., [{"type": "soc", "operator": ">=", "value": 50}]
 

@@ -52,6 +52,14 @@ class Settings(BaseSettings):
     # Time-of-Use Rates (cents per kWh)
     tou_enabled: bool = False
 
+    # Reverse-proxy trust. When False (the default), cookie Secure flags are
+    # derived from the real connection scheme (request.url.scheme), which a
+    # client cannot forge. Set GRIDMIND_TRUST_PROXY_HEADERS=true ONLY when
+    # GridMind sits behind a trusted reverse proxy that terminates TLS and sets
+    # X-Forwarded-Proto — otherwise that header is attacker-controlled and could
+    # be used to downgrade cookies from Secure on an HTTPS deployment.
+    trust_proxy_headers: bool = False
+
     model_config = {
         "env_prefix": "GRIDMIND_",
         "env_file": ".env",

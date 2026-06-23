@@ -27,41 +27,190 @@ const ACTION_TYPES = [
 
 const DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
 
+// Default config for a freshly-selected trigger type.
+function defaultConfigFor(type: string): any {
+  switch (type) {
+    case 'time':
+      return { time: '08:00', days: [...DAYS] }
+    case 'soc':
+      return { operator: '<=', value: 20 }
+    case 'load':
+      return { operator: '>=', value: 5000 }
+    case 'solar':
+      return { operator: '>=', value: 1000 }
+    case 'grid_power':
+      return { operator: '>=', value: 3000 }
+    case 'grid_status':
+      return { status: 'islanded' }
+    case 'grid_clean_pct':
+      return { operator: '>=', value: 50 }
+    case 'grid_fossil_pct':
+      return { operator: '>=', value: 50 }
+    default:
+      return {}
+  }
+}
+
+// Stable per-trigger id generator. Used only as a React key and stripped from
+// the submit payload — never persisted to the backend.
+let _tid = 0
+const nextTriggerId = () => `t${++_tid}`
+
+interface TriggerItem {
+  id: string
+  type: string
+  config: any
+}
+
+interface ExistingRule {
+  id: number
+  name: string
+  description?: string | null
+  trigger_type: string
+  trigger_config: any
+  triggers?: { type: string; config: any }[] | null
+  trigger_logic?: string | null
+  actions: any[]
+  enabled?: boolean
+  priority?: number
+}
+
 interface Props {
   onCreated: () => void
   onCancel: () => void
+  existingRule?: ExistingRule
 }
 
-export default function RuleBuilder({ onCreated, onCancel }: Props) {
-  const [name, setName] = useState('')
-  const [triggerType, setTriggerType] = useState('time')
-  const [triggerConfig, setTriggerConfig] = useState<any>({ time: '08:00', days: [...DAYS] })
-  const [actions, setActions] = useState<any[]>([{ type: 'set_mode', value: 'self_consumption' }])
+// Editor for a single trigger's config — shared by every trigger row so the
+// AND/OR list and a single trigger render identically.
+function TriggerConfigEditor({
+  type,
+  config,
+  onChange,
+}: {
+  type: string
+  config: any
+  onChange: (next: any) => void
+}) {
+  if (type === 'time') {
+    return (
+      <div className="flex gap-3 items-center">
+        <input
+          type="time"
+          className="input"
+          value={config.time || '08:00'}
+          onChange={(e) => onChange({ ...config, time: e.target.value })}
+        />
+        <div className="flex gap-1">
+          {DAYS.map((day) => (
+            <button
+              key={day}
+              className={`w-8 h-8 rounded text-xs font-medium ${
+                config.days?.includes(day)
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-slate-800 text-slate-500'
+              }`}
+              onClick={() => {
+                const days = config.days || []
+                onChange({
+                  ...config,
+                  days: days.includes(day)
+                    ? days.filter((d: string) => d !== day)
+                    : [...days, day],
+                })
+              }}
+            >
+              {day.charAt(0).toUpperCase()}
+            </button>
+          ))}
+        </div>
+      </div>
+    )
+  }
+
+  if (['soc', 'load', 'solar', 'grid_power', 'grid_clean_pct', 'grid_fossil_pct'].includes(type)) {
+    const unit = type === 'soc' || type === 'grid_clean_pct' || type === 'grid_fossil_pct' ? '%' : 'W'
+    return (
+      <div className="flex gap-2 items-center">
+        <select
+          className="select w-24"
+          value={config.operator || '>='}
+          onChange={(e) => onChange({ ...config, operator: e.target.value })}
+        >
+          <option value=">=">{'>='}</option>
+          <option value="<=">{'<='}</option>
+          <option value=">">{'>'}</option>
+          <option value="<">{'<'}</option>
+          <option value="==">{'='}</option>
+        </select>
+        <input
+          type="number"
+          className="input w-32"
+          value={config.value || 0}
+          onChange={(e) => onChange({ ...config, value: Number(e.target.value) })}
+        />
+        <span className="text-sm text-slate-500">{unit}</span>
+      </div>
+    )
+  }
+
+  if (type === 'grid_status') {
+    return (
+      <select
+        className="select w-full"
+        value={config.status || 'islanded'}
+        onChange={(e) => onChange({ status: e.target.value })}
+      >
+        <option value="islanded">Grid Down (Islanded)</option>
+        <option value="connected">Grid Connected</option>
+      </select>
+    )
+  }
+
+  return null
+}
+
+export default function RuleBuilder({ onCreated, onCancel, existingRule }: Props) {
+  const isEdit = !!existingRule
+  const [name, setName] = useState(existingRule?.name ?? '')
+
+  // Triggers: prefer the compound list; fall back to the legacy single
+  // trigger so editing an old rule shows exactly one trigger.
+  const [triggers, setTriggers] = useState<TriggerItem[]>(() => {
+    if (existingRule?.triggers && existingRule.triggers.length > 0) {
+      return existingRule.triggers.map((t) => ({ id: nextTriggerId(), type: t.type, config: t.config ?? {} }))
+    }
+    if (existingRule?.trigger_type) {
+      return [{ id: nextTriggerId(), type: existingRule.trigger_type, config: existingRule.trigger_config ?? {} }]
+    }
+    return [{ id: nextTriggerId(), type: 'time', config: defaultConfigFor('time') }]
+  })
+  const [triggerLogic, setTriggerLogic] = useState<'AND' | 'OR'>(
+    (existingRule?.trigger_logic as 'AND' | 'OR') ?? 'AND'
+  )
+
+  const [actions, setActions] = useState<any[]>(
+    existingRule?.actions ?? [{ type: 'set_mode', value: 'self_consumption' }]
+  )
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
-  const handleTriggerTypeChange = (type: string) => {
-    setTriggerType(type)
-    switch (type) {
-      case 'time':
-        setTriggerConfig({ time: '08:00', days: [...DAYS] })
-        break
-      case 'soc':
-        setTriggerConfig({ operator: '<=', value: 20 })
-        break
-      case 'load':
-        setTriggerConfig({ operator: '>=', value: 5000 })
-        break
-      case 'solar':
-        setTriggerConfig({ operator: '>=', value: 1000 })
-        break
-      case 'grid_power':
-        setTriggerConfig({ operator: '>=', value: 3000 })
-        break
-      case 'grid_status':
-        setTriggerConfig({ status: 'islanded' })
-        break
-    }
+  const addTrigger = () => {
+    setTriggers((prev) => [...prev, { id: nextTriggerId(), type: 'soc', config: defaultConfigFor('soc') }])
+  }
+
+  const removeTrigger = (index: number) => {
+    setTriggers((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== index)))
+  }
+
+  const changeTriggerType = (index: number, type: string) => {
+    setTriggers((prev) =>
+      prev.map((t, i) => (i === index ? { ...t, type, config: defaultConfigFor(type) } : t))
+    )
+  }
+
+  const changeTriggerConfig = (index: number, config: any) => {
+    setTriggers((prev) => prev.map((t, i) => (i === index ? { ...t, config } : t)))
   }
 
   const addAction = () => {
@@ -86,17 +235,32 @@ export default function RuleBuilder({ onCreated, onCancel }: Props) {
     setSaving(true)
     setError('')
 
+    // Submit compound triggers[] + trigger_logic. The local-only `id` is
+    // stripped — the API expects each trigger as {type, config}. The first
+    // trigger is also sent as the legacy single-trigger pair for back-compat.
+    const triggerPayload = triggers.map((t) => ({ type: t.type, config: t.config }))
+    const first = triggerPayload[0]
+    const payload: any = {
+      name,
+      trigger_type: first.type,
+      trigger_config: first.config,
+      triggers: triggerPayload,
+      trigger_logic: triggers.length > 1 ? triggerLogic : 'AND',
+      actions,
+    }
+
     try {
-      await apiFetch('/rules', {
-        method: 'POST',
-        body: JSON.stringify({
-          name,
-          trigger_type: triggerType,
-          trigger_config: triggerConfig,
-          actions,
-          enabled: true,
-        }),
-      })
+      if (isEdit && existingRule) {
+        await apiFetch(`/rules/${existingRule.id}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        })
+      } else {
+        await apiFetch('/rules', {
+          method: 'POST',
+          body: JSON.stringify({ ...payload, enabled: true }),
+        })
+      }
       onCreated()
     } catch (e: any) {
       setError(e.message)
@@ -107,7 +271,7 @@ export default function RuleBuilder({ onCreated, onCancel }: Props) {
 
   return (
     <div className="card">
-      <h3 className="text-lg font-semibold mb-4">New Automation Rule</h3>
+      <h3 className="text-lg font-semibold mb-4">{isEdit ? 'Edit Automation Rule' : 'New Automation Rule'}</h3>
 
       {error && (
         <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-3 mb-4 text-sm text-red-400">
@@ -127,89 +291,66 @@ export default function RuleBuilder({ onCreated, onCancel }: Props) {
         />
       </div>
 
-      {/* Trigger */}
+      {/* Triggers */}
       <div className="mb-4">
-        <label className="block text-sm text-slate-400 mb-1">When (Trigger)</label>
-        <select
-          className="select w-full mb-2"
-          value={triggerType}
-          onChange={(e) => handleTriggerTypeChange(e.target.value)}
-        >
-          {TRIGGER_TYPES.map((t) => (
-            <option key={t.value} value={t.value}>{t.label}</option>
-          ))}
-        </select>
+        <label className="block text-sm text-slate-400 mb-1">When (Triggers)</label>
 
-        {/* Trigger config */}
-        {triggerType === 'time' && (
-          <div className="flex gap-3 items-center">
-            <input
-              type="time"
-              className="input"
-              value={triggerConfig.time || '08:00'}
-              onChange={(e) => setTriggerConfig({ ...triggerConfig, time: e.target.value })}
-            />
-            <div className="flex gap-1">
-              {DAYS.map((day) => (
+        {/* AND/OR selector — only meaningful with 2+ triggers */}
+        {triggers.length > 1 && (
+          <div className="flex gap-1 mb-3">
+            {(['AND', 'OR'] as const).map((mode) => (
+              <button
+                key={mode}
+                onClick={() => setTriggerLogic(mode)}
+                className={`px-3 py-1 rounded text-xs font-medium ${
+                  triggerLogic === mode
+                    ? 'bg-blue-600 text-white'
+                    : 'bg-slate-800 text-slate-400'
+                }`}
+              >
+                {mode === 'AND' ? 'Match ALL (AND)' : 'Match ANY (OR)'}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {triggers.map((trigger, i) => (
+          <div key={trigger.id} className="mb-3 rounded-lg border border-slate-800 p-3">
+            <div className="flex gap-2 items-center mb-2">
+              {triggers.length > 1 && (
+                <span className="text-xs font-medium text-slate-500 w-10">
+                  {i === 0 ? 'IF' : triggerLogic}
+                </span>
+              )}
+              <select
+                className="select flex-1"
+                value={trigger.type}
+                onChange={(e) => changeTriggerType(i, e.target.value)}
+              >
+                {TRIGGER_TYPES.map((t) => (
+                  <option key={t.value} value={t.value}>{t.label}</option>
+                ))}
+              </select>
+              {triggers.length > 1 && (
                 <button
-                  key={day}
-                  className={`w-8 h-8 rounded text-xs font-medium ${
-                    triggerConfig.days?.includes(day)
-                      ? 'bg-blue-600 text-white'
-                      : 'bg-slate-800 text-slate-500'
-                  }`}
-                  onClick={() => {
-                    const days = triggerConfig.days || []
-                    setTriggerConfig({
-                      ...triggerConfig,
-                      days: days.includes(day)
-                        ? days.filter((d: string) => d !== day)
-                        : [...days, day],
-                    })
-                  }}
+                  onClick={() => removeTrigger(i)}
+                  className="p-1.5 text-slate-500 hover:text-red-400"
                 >
-                  {day.charAt(0).toUpperCase()}
+                  <Trash2 className="w-4 h-4" />
                 </button>
-              ))}
+              )}
             </div>
-          </div>
-        )}
-
-        {['soc', 'load', 'solar', 'grid_power'].includes(triggerType) && (
-          <div className="flex gap-2 items-center">
-            <select
-              className="select w-24"
-              value={triggerConfig.operator || '>='}
-              onChange={(e) => setTriggerConfig({ ...triggerConfig, operator: e.target.value })}
-            >
-              <option value=">=">{'>='};</option>
-              <option value="<=">{'<='}</option>
-              <option value=">">{'>'}</option>
-              <option value="<">{'<'}</option>
-              <option value="==">{'='}</option>
-            </select>
-            <input
-              type="number"
-              className="input w-32"
-              value={triggerConfig.value || 0}
-              onChange={(e) => setTriggerConfig({ ...triggerConfig, value: Number(e.target.value) })}
+            <TriggerConfigEditor
+              type={trigger.type}
+              config={trigger.config}
+              onChange={(next) => changeTriggerConfig(i, next)}
             />
-            <span className="text-sm text-slate-500">
-              {triggerType === 'soc' ? '%' : 'W'}
-            </span>
           </div>
-        )}
+        ))}
 
-        {triggerType === 'grid_status' && (
-          <select
-            className="select w-full"
-            value={triggerConfig.status || 'islanded'}
-            onChange={(e) => setTriggerConfig({ status: e.target.value })}
-          >
-            <option value="islanded">Grid Down (Islanded)</option>
-            <option value="connected">Grid Connected</option>
-          </select>
-        )}
+        <button onClick={addTrigger} className="btn-secondary text-sm flex items-center gap-1 mt-1">
+          <Plus className="w-3.5 h-3.5" /> Add Trigger
+        </button>
       </div>
 
       {/* Actions */}
@@ -311,7 +452,7 @@ export default function RuleBuilder({ onCreated, onCancel }: Props) {
       <div className="flex gap-2 justify-end">
         <button onClick={onCancel} className="btn-secondary">Cancel</button>
         <button onClick={handleSave} disabled={saving} className="btn-primary">
-          {saving ? 'Saving...' : 'Create Rule'}
+          {saving ? 'Saving...' : isEdit ? 'Save Rule' : 'Create Rule'}
         </button>
       </div>
     </div>

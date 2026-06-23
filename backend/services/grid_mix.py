@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 import httpx
 
 from services import setup_store
+from services.datetime_utils import local_now_to_utc_naive
 
 logger = logging.getLogger(__name__)
 
@@ -190,8 +191,11 @@ async def fetch_grid_mix() -> dict | None:
         return None
 
     # Request last 48 hours of data to ensure we have a full 24 local hours
-    # (EIA data lags 1-2 hours, plus timezone offsets can shift the window)
-    now = datetime.utcnow()
+    # (EIA data lags 1-2 hours, plus timezone offsets can shift the window).
+    # The EIA `start` filter is in UTC and EIA periods are UTC (see the
+    # UTC->local display conversion below), so the window stays UTC; we route
+    # "now" through the shared tz helper for a single utcnow() code path (#57).
+    now = local_now_to_utc_naive(setup_store.get_timezone())
     start = (now - timedelta(hours=48)).strftime("%Y-%m-%dT%H")
 
     try:

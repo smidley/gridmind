@@ -20,6 +20,8 @@ interface Rule {
   priority: number
   trigger_type: string
   trigger_config: any
+  triggers?: { type: string; config: any }[] | null
+  trigger_logic?: string | null
   actions: any[]
   one_shot: boolean
   last_triggered: string | null

@@ -318,13 +318,117 @@ async def disable():
 
 
 def _get_local_now() -> datetime:
-    """Get current time in user's timezone."""
-    tz_name = setup_store.get_timezone()
-    try:
-        tz = ZoneInfo(tz_name)
-    except Exception:
-        tz = ZoneInfo("America/New_York")
-    return datetime.now(tz)
+    """Get current time in user's timezone.
+
+    Delegates to the shared helper so there is a single implementation of the
+    local-now logic (issue #57). Kept as a thin wrapper for back-compat with
+    existing callers in this module.
+    """
+    from services.datetime_utils import get_local_now
+    return get_local_now(setup_store.get_timezone())
+
+
+def _load_stored_tariff() -> dict | None:
+    """Load the user-configured utility tariff from setup_store.
+
+    Returns the tariff dict (with a normalized list of TOU periods) only when
+    a usable TOU schedule is present, otherwise None so callers fall back to
+    Tesla data or manual peak hours.
+    """
+    tariff = setup_store.get("tariff")
+    if not tariff or not isinstance(tariff, dict):
+        return None
+    if tariff.get("rate_type") == "flat":
+        return None  # flat rate has no peak window to derive
+    periods = tariff.get("periods") or []
+    if not periods:
+        return None
+    return tariff
+
+
+def _peak_period_names(periods: list) -> set[str]:
+    """Names of the TOU period(s) that count as 'peak'.
+
+    Prefers any period explicitly named on_peak; if none exist, falls back to
+    the single highest-rate period so a 2-tier plan still has a peak window.
+    """
+    on_peak = {str(p.get("name", "")).lower() for p in periods
+               if str(p.get("name", "")).lower() == "on_peak"}
+    if on_peak:
+        return on_peak
+    best = max(periods, key=lambda p: p.get("rate", 0), default=None)
+    if best is None:
+        return set()
+    return {str(best.get("name", "")).lower()}
+
+
+def _stored_tariff_peak_info(now: datetime) -> dict | None:
+    """Derive peak status from the user-configured tariff in setup_store.
+
+    Returns a dict shaped like _get_tou_peak_info's result (with source="tariff"),
+    or None when no usable tariff is configured. Mirrors the cloud /site/tariff
+    period-matching logic: days are 0=Mon..6=Sun, hours 0-24, ranges may wrap
+    past midnight.
+    """
+    tariff = _load_stored_tariff()
+    if tariff is None:
+        return None
+
+    periods = tariff.get("periods") or []
+    peak_names = _peak_period_names(periods)
+    day_of_week = now.weekday()  # 0=Mon .. 6=Sun
+    hour = now.hour
+
+    matched = None
+    for p in periods:
+        p_days = p.get("days")
+        if p_days is None:
+            p_days = [0, 1, 2, 3, 4, 5, 6]
+        if day_of_week not in p_days:
+            continue
+        start = int(p.get("start_hour", 0))
+        end = int(p.get("end_hour", 24))
+        if start <= end:
+            in_range = start <= hour < end
+        else:
+            # Overnight wrap (e.g. 21 -> 7)
+            in_range = hour >= start or hour < end
+        if in_range:
+            matched = p
+            break
+
+    if matched is None:
+        return {"in_peak": False, "peak_end_minutes": None,
+                "period_name": "OFF_PEAK", "source": "tariff"}
+
+    name = str(matched.get("name", "off_peak")).lower()
+    is_peak = name in peak_names
+    end = int(matched.get("end_hour", 24))
+    return {
+        "in_peak": is_peak,
+        "peak_end_minutes": (end % 24 or 24) * 60 if is_peak else None,
+        "period_name": name.upper(),
+        "source": "tariff",
+    }
+
+
+def _stored_tariff_peak_start_hour(now: datetime) -> int | None:
+    """Find when the peak period starts today from the user-configured tariff."""
+    tariff = _load_stored_tariff()
+    if tariff is None:
+        return None
+    periods = tariff.get("periods") or []
+    peak_names = _peak_period_names(periods)
+    day_of_week = now.weekday()
+    for p in periods:
+        if str(p.get("name", "")).lower() not in peak_names:
+            continue
+        p_days = p.get("days")
+        if p_days is None:
+            p_days = [0, 1, 2, 3, 4, 5, 6]
+        if day_of_week in p_days:
+            return int(p.get("start_hour", _state["peak_start_hour"]))
+    return None
 
 
 def _get_tou_peak_info(now: datetime) -> dict:
@@ -419,7 +523,14 @@ def _get_tou_peak_info(now: datetime) -> dict:
         return {"in_peak": False, "peak_end_minutes": None, "period_name": "OFF_PEAK", "source": "tou"}
 
     except Exception as e:
-        # TOU data unavailable — fall back to manual peak hours (weekdays only)
+        # No Tesla TOU data — try the user-configured tariff (self-hosted path).
+        stored = _stored_tariff_peak_info(now)
+        if stored is not None:
+            logger.debug("GridMind Optimize TOU: using stored tariff (period=%s, in_peak=%s, reason=%s)",
+                         stored["period_name"], stored["in_peak"], e)
+            return stored
+
+        # Nothing configured — fall back to manual peak hours (weekdays only).
         # Most TOU plans only have peak on weekdays (Mon-Fri)
         peak_start = _state["peak_start_hour"]
         peak_end = _state["peak_end_hour"]
@@ -455,8 +566,11 @@ async def _get_rolling_home_load_kw(fallback_watts: float = 0) -> float:
     try:
         from sqlalchemy import select, func
         from database import async_session, EnergyReading
+        from services.datetime_utils import local_now_to_utc_naive
 
-        cutoff = datetime.utcnow() - timedelta(hours=2)
+        # Readings store naive UTC; anchor the rolling window via the shared
+        # tz helper so all "now" derivations go through one path (issue #57).
+        cutoff = local_now_to_utc_naive(setup_store.get_timezone()) - timedelta(hours=2)
         async with async_session() as session:
             result = await session.execute(
                 select(func.avg(EnergyReading.home_power))
@@ -508,6 +622,11 @@ def _get_peak_start_hour(now: datetime) -> int:
 
     except Exception:
         pass
+
+    # Self-hosted: derive peak start from the user-configured tariff if present.
+    stored_start = _stored_tariff_peak_start_hour(now)
+    if stored_start is not None:
+        return stored_start
 
     return _state["peak_start_hour"]
 

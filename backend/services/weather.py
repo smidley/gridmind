@@ -17,22 +17,65 @@ OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 
 def _get_solar_config() -> dict:
-    """Get solar panel configuration from setup store with defaults."""
+    """Get solar panel configuration from setup store with defaults.
+
+    Returns per-array configs (``arrays``) plus shared efficiency settings.
+    Falls back to synthesizing a single array from the legacy flat keys so
+    configs saved before multi-array support keep working.
+    """
+    arrays = setup_store.get("solar_arrays")
+    if not arrays:
+        arrays = [{
+            "name": "Main Array",
+            "capacity_kw": float(setup_store.get("solar_capacity_kw") or 5.0),
+            "tilt": float(setup_store.get("solar_tilt") or 30),       # degrees from horizontal
+            "azimuth": float(setup_store.get("solar_azimuth") or 0),  # 0=South, -90=East, 90=West
+        }]
     return {
-        "capacity_kw": float(setup_store.get("solar_capacity_kw") or 5.0),
-        "tilt": float(setup_store.get("solar_tilt") or 30),        # degrees from horizontal
-        "azimuth": float(setup_store.get("solar_azimuth") or 0),    # 0=South, -90=East, 90=West
+        "arrays": arrays,
         "dc_ac_ratio": float(setup_store.get("solar_dc_ac_ratio") or 1.2),
         "inverter_efficiency": float(setup_store.get("solar_inverter_efficiency") or 0.96),
         "system_losses": float(setup_store.get("solar_system_losses") or 14),  # percent
     }
 
 
+async def _fetch_orientation_data(
+    client: httpx.AsyncClient, latitude: float, longitude: float,
+    tilt: float, azimuth: float, timezone: str,
+) -> dict | None:
+    """Fetch the Open-Meteo forecast for a single (tilt, azimuth) orientation."""
+    # Build hourly variables - request both GHI and Global Tilted Irradiance (GTI).
+    # GTI accounts for panel tilt and azimuth, giving more accurate results.
+    params = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "hourly": "shortwave_radiation,global_tilted_irradiance,cloud_cover,temperature_2m",
+        "daily": "sunrise,sunset",
+        "timezone": timezone,
+        "forecast_days": 7,
+        # These parameters control the global_tilted_irradiance calculation.
+        # Open-Meteo uses a signed azimuth: 0=South, -90=East, 90=West, ±180=North,
+        # which matches the app's convention, so the value passes straight through.
+        "tilt": max(0, min(90, int(tilt))),
+        "azimuth": max(-180, min(180, int(azimuth))),
+    }
+    try:
+        response = await client.get(OPEN_METEO_URL, params=params, timeout=15.0)
+        response.raise_for_status()
+        return response.json()
+    except Exception as e:
+        logger.warning("Forecast fetch failed for tilt=%s az=%s: %s", tilt, azimuth, e)
+        return None
+
+
 async def fetch_solar_forecast() -> list[dict]:
     """Fetch solar irradiance forecast from Open-Meteo.
 
-    Uses Global Tilted Irradiance (GTI) when panel tilt/azimuth are configured,
-    falling back to horizontal GHI. Estimates PV output based on panel config.
+    Supports multiple solar arrays: arrays are grouped by unique
+    (tilt, azimuth) orientation, one forecast API call is made per
+    orientation, and estimated generation is summed across all arrays.
+    Uses Global Tilted Irradiance (GTI) when available, falling back to
+    horizontal GHI.
 
     NOT cached — this function writes to the database as a side effect.
     Called by the scheduler every 6 hours.
@@ -46,78 +89,85 @@ async def fetch_solar_forecast() -> list[dict]:
         return []
 
     solar_config = _get_solar_config()
+    arrays = solar_config["arrays"]
+    inverter_eff = solar_config["inverter_efficiency"]
+    system_loss_factor = 1 - (solar_config["system_losses"] / 100)
 
-    # Build hourly variables - request both GHI and Global Tilted Irradiance (GTI)
-    # GTI accounts for panel tilt and azimuth, giving more accurate results
-    hourly_vars = [
-        "shortwave_radiation",
-        "global_tilted_irradiance",
-        "cloud_cover",
-        "temperature_2m",
-    ]
+    # Group arrays by unique orientation to minimize API calls; sum capacity.
+    orientations: dict[tuple[int, int], float] = {}
+    for arr in arrays:
+        key = (int(arr.get("tilt", 30)), int(arr.get("azimuth", 0)))
+        orientations[key] = orientations.get(key, 0.0) + float(arr.get("capacity_kw", 0) or 0)
 
-    params = {
-        "latitude": latitude,
-        "longitude": longitude,
-        "hourly": ",".join(hourly_vars),
-        "daily": "sunrise,sunset",
-        "timezone": timezone,
-        "forecast_days": 7,
-        # These parameters control global_tilted_irradiance calculation
-        "tilt": solar_config["tilt"],
-        "azimuth": solar_config["azimuth"],
-    }
-
+    # Fetch data once per unique orientation.
+    orientation_data: dict[tuple[int, int], dict] = {}
+    sun_times_data = None
     try:
         async with httpx.AsyncClient() as client:
-            response = await client.get(OPEN_METEO_URL, params=params, timeout=15.0)
-            response.raise_for_status()
-            data = response.json()
+            for (tilt, azimuth) in orientations:
+                data = await _fetch_orientation_data(
+                    client, latitude, longitude, tilt, azimuth, timezone
+                )
+                if data:
+                    orientation_data[(tilt, azimuth)] = data
+                    if sun_times_data is None:
+                        sun_times_data = data  # First success drives sun times.
     except Exception as e:
         logger.error("Failed to fetch solar forecast: %s", e)
         return []
 
-    hourly = data.get("hourly", {})
-    times = hourly.get("time", [])
-    # Prefer tilted irradiance (global_tilted_irradiance) if available, else use GHI
-    radiation = (hourly.get("global_tilted_irradiance")
-                 or hourly.get("shortwave_radiation", []))
-    cloud_cover = hourly.get("cloud_cover", [])
-    temperature = hourly.get("temperature_2m", [])
+    if not orientation_data:
+        return []
 
-    # PV generation calculation parameters
-    capacity_w = solar_config["capacity_kw"] * 1000
-    inverter_eff = solar_config["inverter_efficiency"]
-    system_loss_factor = 1 - (solar_config["system_losses"] / 100)
+    # Use the first orientation's time/cloud/temp arrays as the reference grid.
+    ref_data = next(iter(orientation_data.values()))
+    ref_hourly = ref_data.get("hourly", {})
+    times = ref_hourly.get("time", [])
+    cloud_cover = ref_hourly.get("cloud_cover", [])
+    temperature = ref_hourly.get("temperature_2m", [])
+    total_capacity_kw = sum(orientations.values())
 
     forecasts = []
     for i, time_str in enumerate(times):
         dt = datetime.fromisoformat(time_str)
-        irradiance = radiation[i] if i < len(radiation) else 0
         clouds = cloud_cover[i] if i < len(cloud_cover) else 0
         temp = temperature[i] if i < len(temperature) else 25
 
-        # PV output estimation:
-        # P = Irradiance/1000 * Capacity * InverterEff * (1 - SystemLosses) * TempFactor
-        # Temperature coefficient: ~-0.4%/°C above 25°C for crystalline silicon
+        # Temperature coefficient: ~-0.4%/°C above 25°C for crystalline silicon.
         temp_factor = 1.0 + (-0.004 * max(temp - 25, 0))
 
-        estimated_watts = ((irradiance / 1000)
-                          * capacity_w
-                          * inverter_eff
-                          * system_loss_factor
-                          * temp_factor)
+        # Sum PV output across orientations:
+        # P = Irradiance/1000 * Capacity * InverterEff * (1 - SystemLosses) * TempFactor
+        total_watts = 0.0
+        weighted_irradiance = 0.0
+        for (tilt, azimuth), cap_kw in orientations.items():
+            data = orientation_data.get((tilt, azimuth))
+            if not data:
+                continue
+            hourly = data.get("hourly", {})
+            radiation = (hourly.get("global_tilted_irradiance")
+                         or hourly.get("shortwave_radiation", []))
+            irradiance = radiation[i] if i < len(radiation) else 0
+            capacity_w = cap_kw * 1000
+            total_watts += ((irradiance / 1000)
+                            * capacity_w
+                            * inverter_eff
+                            * system_loss_factor
+                            * temp_factor)
+            weighted_irradiance += irradiance * cap_kw
+
+        avg_irradiance = (weighted_irradiance / total_capacity_kw) if total_capacity_kw else 0
 
         forecasts.append({
             "date": dt.strftime("%Y-%m-%d"),
             "hour": dt.hour,
-            "irradiance_wm2": irradiance,
-            "estimated_generation_w": round(max(estimated_watts, 0), 1),
+            "irradiance_wm2": round(avg_irradiance, 1),
+            "estimated_generation_w": round(max(total_watts, 0), 1),
             "cloud_cover_pct": clouds,
         })
 
-    # Store sunrise/sunset data
-    daily_data = data.get("daily", {})
+    # Store sunrise/sunset data (from the first successful orientation response).
+    daily_data = (sun_times_data or {}).get("daily", {})
     daily_dates = daily_data.get("time", [])
     sunrises = daily_data.get("sunrise", [])
     sunsets = daily_data.get("sunset", [])
@@ -135,7 +185,10 @@ async def fetch_solar_forecast() -> list[dict]:
     # Store in database
     await _save_forecasts(forecasts)
 
-    logger.info("Fetched solar forecast: %d hourly entries", len(forecasts))
+    logger.info(
+        "Fetched solar forecast: %d hourly entries (%d orientation(s))",
+        len(forecasts), len(orientations),
+    )
     return forecasts
 
 

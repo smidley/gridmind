@@ -3,7 +3,7 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -124,8 +124,30 @@ async def save_location(req: LocationCoordsRequest):
     }
 
 
+class SolarArray(BaseModel):
+    """A single solar array with its own orientation.
+
+    Matches the payload the frontend sends (name/capacity_kw/tilt/azimuth,
+    plus optional panel_count/panel_wattage).
+    """
+    name: str = "Main Array"
+    capacity_kw: float = 0           # DC panel capacity for this array in kW
+    tilt: float = 30                 # Panel tilt (degrees from horizontal, 0=flat, 90=vertical)
+    azimuth: float = 0               # Panel azimuth (0=South, -90=East, 90=West, 180=North)
+    panel_count: Optional[int] = None
+    panel_wattage: Optional[int] = None
+
+
+# Maximum number of solar arrays a user can configure (matches frontend + cloud).
+MAX_SOLAR_ARRAYS = 4
+
+
 class SolarConfigRequest(BaseModel):
-    capacity_kw: float              # Total DC panel capacity in kW
+    # Multi-array configuration. When provided, each array carries its own
+    # capacity/tilt/azimuth so the forecast can sum across orientations.
+    arrays: Optional[list[SolarArray]] = None
+    # Legacy flat fields (kept for backward compatibility with old clients).
+    capacity_kw: Optional[float] = None  # Total DC panel capacity in kW
     tilt: float = 30                # Panel tilt (degrees from horizontal, 0=flat, 90=vertical)
     azimuth: float = 0              # Panel azimuth (0=South, -90=East, 90=West, 180=North)
     dc_ac_ratio: float = 1.2        # DC/AC ratio (panels to inverter)
@@ -133,27 +155,81 @@ class SolarConfigRequest(BaseModel):
     system_losses: float = 14       # Total system losses % (wiring, soiling, shading, etc.)
 
 
+def _synthesize_arrays_from_flat() -> list[dict]:
+    """Build a single-element arrays list from the stored legacy flat keys.
+
+    Used so configs saved before multi-array support keep working.
+    """
+    capacity = float(setup_store.get("solar_capacity_kw") or 0)
+    return [{
+        "name": "Main Array",
+        "capacity_kw": capacity,
+        "tilt": float(setup_store.get("solar_tilt") or 30),
+        "azimuth": float(setup_store.get("solar_azimuth") or 0),
+    }]
+
+
 @router.post("/setup/solar")
 async def save_solar_config(req: SolarConfigRequest):
-    """Save solar panel system configuration for forecast calibration."""
-    if req.capacity_kw <= 0:
+    """Save solar panel system configuration for forecast calibration.
+
+    Accepts either a multi-array payload (``arrays``) or the legacy flat
+    fields. Persists both ``solar_arrays`` (JSON) and the flat keys (from
+    the first array) so older readers keep working.
+    """
+    # Build the validated arrays list (cap at MAX_SOLAR_ARRAYS).
+    if req.arrays:
+        arrays: list[dict] = []
+        for i, a in enumerate(req.arrays[:MAX_SOLAR_ARRAYS]):
+            entry = {
+                "name": a.name or f"Array {i + 1}",
+                "capacity_kw": max(a.capacity_kw, 0.0),
+                "tilt": max(0.0, min(90.0, a.tilt)),
+                "azimuth": max(-180.0, min(180.0, a.azimuth)),
+            }
+            if a.panel_count is not None:
+                entry["panel_count"] = max(0, int(a.panel_count))
+            if a.panel_wattage is not None:
+                entry["panel_wattage"] = max(0, int(a.panel_wattage))
+            arrays.append(entry)
+    else:
+        # Legacy flat format — wrap as a single array.
+        # Clamp to the same valid ranges as the multi-array branch so both
+        # paths store consistent values (tilt 0..90, signed azimuth -180..180).
+        arrays = [{
+            "name": "Main Array",
+            "capacity_kw": max(float(req.capacity_kw or 0), 0.0),
+            "tilt": max(0.0, min(90.0, float(req.tilt))),
+            "azimuth": max(-180.0, min(180.0, float(req.azimuth))),
+        }]
+
+    total_capacity = sum(a["capacity_kw"] for a in arrays)
+    if total_capacity <= 0:
         raise HTTPException(status_code=400, detail="Capacity must be greater than 0.")
 
+    first = arrays[0]
     setup_store.update({
-        "solar_capacity_kw": req.capacity_kw,
-        "solar_tilt": req.tilt,
-        "solar_azimuth": req.azimuth,
+        "solar_arrays": arrays,
+        # Flat keys kept in sync for backward compat (capacity = sum of arrays).
+        "solar_capacity_kw": total_capacity,
+        "solar_tilt": first["tilt"],
+        "solar_azimuth": first["azimuth"],
         "solar_dc_ac_ratio": req.dc_ac_ratio,
         "solar_inverter_efficiency": req.inverter_efficiency,
         "solar_system_losses": req.system_losses,
     })
 
-    return {"success": True, "message": "Solar configuration saved."}
+    return {"success": True, "message": "Solar configuration saved.", "arrays": arrays}
 
 
 @router.get("/setup/solar")
 async def get_solar_config():
-    """Get current solar panel configuration."""
+    """Get current solar panel configuration (legacy flat fields + arrays)."""
+    arrays = setup_store.get("solar_arrays")
+    if not arrays:
+        # Synthesize a single array from legacy flat keys for old configs.
+        arrays = _synthesize_arrays_from_flat()
+
     return {
         "capacity_kw": float(setup_store.get("solar_capacity_kw") or 0),
         "tilt": float(setup_store.get("solar_tilt") or 30),
@@ -161,6 +237,7 @@ async def get_solar_config():
         "dc_ac_ratio": float(setup_store.get("solar_dc_ac_ratio") or 1.2),
         "inverter_efficiency": float(setup_store.get("solar_inverter_efficiency") or 0.96),
         "system_losses": float(setup_store.get("solar_system_losses") or 14),
+        "arrays": arrays,
         "configured": bool(setup_store.get("solar_capacity_kw")),
     }
 
@@ -664,6 +741,83 @@ async def delete_tou_rate(rate_id: int, db: AsyncSession = Depends(get_db)):
     await db.delete(rate)
     await db.commit()
     return {"deleted": True}
+
+
+# --- Utility Tariff / TOU Rate Editor ---
+#
+# Stores the user's utility rate plan as a single JSON blob in setup_store
+# (key "tariff"). The GridMind Optimize automation reads these periods to
+# derive its peak window; when no tariff is configured it falls back to the
+# manual peak_start/peak_end hours. Shape matches the cloud /site/tariff API
+# so the frontend editor ports cleanly.
+
+
+class TariffPeriod(BaseModel):
+    name: str = "off_peak"        # off_peak | partial_peak | on_peak | flat
+    rate: float = 0.0             # buy/import rate $/kWh
+    export_rate: float = 0.0      # sell/export rate $/kWh
+    sell_rate: Optional[float] = None  # alias kept for cloud compatibility
+    start_hour: int = 0           # 0-24
+    end_hour: int = 24            # 0-24 (may wrap past midnight if < start_hour)
+    days: list[int] = [0, 1, 2, 3, 4, 5, 6]  # 0=Mon .. 6=Sun
+
+    @field_validator("start_hour", "end_hour")
+    @classmethod
+    def _validate_hour(cls, v: int) -> int:
+        if not (0 <= v <= 24):
+            raise ValueError("start_hour and end_hour must be between 0 and 24")
+        return v
+
+    @field_validator("days")
+    @classmethod
+    def _validate_days(cls, v: list[int]) -> list[int]:
+        for d in v:
+            if not (0 <= d <= 6):
+                raise ValueError("days must be integers between 0 (Mon) and 6 (Sun)")
+        return v
+
+
+class TariffConfig(BaseModel):
+    rate_type: str = "tou"        # "flat" | "tou"
+    utility_name: Optional[str] = ""
+    plan_name: Optional[str] = ""
+    periods: list[TariffPeriod] = []
+
+    @model_validator(mode="after")
+    def _validate_tou_has_periods(self) -> "TariffConfig":
+        if self.rate_type == "tou" and not self.periods:
+            raise ValueError("rate_type 'tou' requires at least one rate period")
+        return self
+
+
+@router.get("/tariff")
+async def get_tariff():
+    """Return the saved utility tariff (rate plan), or {configured: false}."""
+    tariff = setup_store.get("tariff")
+    if not tariff:
+        return {"configured": False}
+    # Always report configured for a stored tariff
+    tariff = dict(tariff)
+    tariff["configured"] = True
+    return tariff
+
+
+@router.post("/tariff")
+async def save_tariff(config: TariffConfig):
+    """Persist the user's utility tariff so the optimizer can derive peak windows."""
+    data = config.model_dump()
+    # Normalize: ensure export/sell rates mirror each other, default plan name.
+    for p in data.get("periods", []):
+        if p.get("sell_rate") is None:
+            p["sell_rate"] = p.get("export_rate", 0.0)
+        elif not p.get("export_rate"):
+            p["export_rate"] = p["sell_rate"]
+    if data["rate_type"] == "flat" and not data.get("plan_name"):
+        data["plan_name"] = "Flat Rate"
+    data["configured"] = True
+    data["source"] = "manual"
+    setup_store.set("tariff", data)
+    return data
 
 
 # --- App Settings Key-Value ---
