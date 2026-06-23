@@ -54,8 +54,10 @@ async def _fetch_orientation_data(
         "timezone": timezone,
         "forecast_days": 7,
         # These parameters control the global_tilted_irradiance calculation.
+        # Open-Meteo uses a signed azimuth: 0=South, -90=East, 90=West, ±180=North,
+        # which matches the app's convention, so the value passes straight through.
         "tilt": max(0, min(90, int(tilt))),
-        "azimuth": max(0, min(359, int(azimuth))),
+        "azimuth": max(-180, min(180, int(azimuth))),
     }
     try:
         response = await client.get(OPEN_METEO_URL, params=params, timeout=15.0)

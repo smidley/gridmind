@@ -51,7 +51,13 @@ function defaultConfigFor(type: string): any {
   }
 }
 
+// Stable per-trigger id generator. Used only as a React key and stripped from
+// the submit payload — never persisted to the backend.
+let _tid = 0
+const nextTriggerId = () => `t${++_tid}`
+
 interface TriggerItem {
+  id: string
   type: string
   config: any
 }
@@ -62,7 +68,7 @@ interface ExistingRule {
   description?: string | null
   trigger_type: string
   trigger_config: any
-  triggers?: TriggerItem[] | null
+  triggers?: { type: string; config: any }[] | null
   trigger_logic?: string | null
   actions: any[]
   enabled?: boolean
@@ -172,12 +178,12 @@ export default function RuleBuilder({ onCreated, onCancel, existingRule }: Props
   // trigger so editing an old rule shows exactly one trigger.
   const [triggers, setTriggers] = useState<TriggerItem[]>(() => {
     if (existingRule?.triggers && existingRule.triggers.length > 0) {
-      return existingRule.triggers.map((t) => ({ type: t.type, config: t.config ?? {} }))
+      return existingRule.triggers.map((t) => ({ id: nextTriggerId(), type: t.type, config: t.config ?? {} }))
     }
     if (existingRule?.trigger_type) {
-      return [{ type: existingRule.trigger_type, config: existingRule.trigger_config ?? {} }]
+      return [{ id: nextTriggerId(), type: existingRule.trigger_type, config: existingRule.trigger_config ?? {} }]
     }
-    return [{ type: 'time', config: defaultConfigFor('time') }]
+    return [{ id: nextTriggerId(), type: 'time', config: defaultConfigFor('time') }]
   })
   const [triggerLogic, setTriggerLogic] = useState<'AND' | 'OR'>(
     (existingRule?.trigger_logic as 'AND' | 'OR') ?? 'AND'
@@ -190,24 +196,21 @@ export default function RuleBuilder({ onCreated, onCancel, existingRule }: Props
   const [error, setError] = useState('')
 
   const addTrigger = () => {
-    setTriggers([...triggers, { type: 'soc', config: defaultConfigFor('soc') }])
+    setTriggers((prev) => [...prev, { id: nextTriggerId(), type: 'soc', config: defaultConfigFor('soc') }])
   }
 
   const removeTrigger = (index: number) => {
-    if (triggers.length <= 1) return
-    setTriggers(triggers.filter((_, i) => i !== index))
+    setTriggers((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== index)))
   }
 
   const changeTriggerType = (index: number, type: string) => {
-    const updated = [...triggers]
-    updated[index] = { type, config: defaultConfigFor(type) }
-    setTriggers(updated)
+    setTriggers((prev) =>
+      prev.map((t, i) => (i === index ? { ...t, type, config: defaultConfigFor(type) } : t))
+    )
   }
 
   const changeTriggerConfig = (index: number, config: any) => {
-    const updated = [...triggers]
-    updated[index] = { ...updated[index], config }
-    setTriggers(updated)
+    setTriggers((prev) => prev.map((t, i) => (i === index ? { ...t, config } : t)))
   }
 
   const addAction = () => {
@@ -232,14 +235,16 @@ export default function RuleBuilder({ onCreated, onCancel, existingRule }: Props
     setSaving(true)
     setError('')
 
-    // Submit compound triggers[] + trigger_logic. The first trigger is also
-    // sent as the legacy single-trigger pair for backward compatibility.
-    const first = triggers[0]
+    // Submit compound triggers[] + trigger_logic. The local-only `id` is
+    // stripped — the API expects each trigger as {type, config}. The first
+    // trigger is also sent as the legacy single-trigger pair for back-compat.
+    const triggerPayload = triggers.map((t) => ({ type: t.type, config: t.config }))
+    const first = triggerPayload[0]
     const payload: any = {
       name,
       trigger_type: first.type,
       trigger_config: first.config,
-      triggers,
+      triggers: triggerPayload,
       trigger_logic: triggers.length > 1 ? triggerLogic : 'AND',
       actions,
     }
@@ -310,7 +315,7 @@ export default function RuleBuilder({ onCreated, onCancel, existingRule }: Props
         )}
 
         {triggers.map((trigger, i) => (
-          <div key={i} className="mb-3 rounded-lg border border-slate-800 p-3">
+          <div key={trigger.id} className="mb-3 rounded-lg border border-slate-800 p-3">
             <div className="flex gap-2 items-center mb-2">
               {triggers.length > 1 && (
                 <span className="text-xs font-medium text-slate-500 w-10">

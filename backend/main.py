@@ -242,10 +242,22 @@ async def app_auth_login(data: LoginRequest, request: Request, response: Respons
     # Only mark the cookie Secure when the request actually arrived over HTTPS.
     # Many self-hosters run GridMind over plain HTTP (bare or behind a reverse
     # proxy). A Secure cookie is silently dropped by the browser on HTTP, so the
-    # session never sticks and every subsequent write 401s. Honor the
-    # X-Forwarded-Proto header set by reverse proxies that terminate TLS.
-    forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
-    is_https = forwarded_proto == "https" or request.url.scheme == "https"
+    # session never sticks and every subsequent write 401s (original bug #56).
+    #
+    # Trade-off: X-Forwarded-Proto is set by the client connection, so trusting
+    # it unconditionally would let any HTTP client send "x-forwarded-proto: http"
+    # to downgrade the cookie to non-Secure even on an HTTPS deployment. By
+    # default we therefore rely on request.url.scheme (the real connection scheme,
+    # which cannot be forged). Operators running behind a trusted TLS-terminating
+    # reverse proxy can opt in via GRIDMIND_TRUST_PROXY_HEADERS=true, which lets
+    # the forwarded proto also mark the cookie Secure.
+    #   - Direct HTTP (no proxy):  scheme=http  -> secure=False -> cookie sticks (#56)
+    #   - Direct HTTPS:            scheme=https -> secure=True
+    #   - Trusted proxy + TLS:     trust on, x-forwarded-proto=https -> secure=True
+    is_https = request.url.scheme == "https"
+    if settings.trust_proxy_headers:
+        forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip()
+        is_https = is_https or forwarded_proto == "https"
     response.set_cookie(
         key="gridmind_session",
         value=token,

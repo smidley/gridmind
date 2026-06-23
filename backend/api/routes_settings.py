@@ -3,7 +3,7 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -133,7 +133,7 @@ class SolarArray(BaseModel):
     name: str = "Main Array"
     capacity_kw: float = 0           # DC panel capacity for this array in kW
     tilt: float = 30                 # Panel tilt (degrees from horizontal, 0=flat, 90=vertical)
-    azimuth: float = 180             # Panel azimuth (0=North, 90=East, 180=South, 270=West)
+    azimuth: float = 0               # Panel azimuth (0=South, -90=East, 90=West, 180=North)
     panel_count: Optional[int] = None
     panel_wattage: Optional[int] = None
 
@@ -185,7 +185,7 @@ async def save_solar_config(req: SolarConfigRequest):
                 "name": a.name or f"Array {i + 1}",
                 "capacity_kw": max(a.capacity_kw, 0.0),
                 "tilt": max(0.0, min(90.0, a.tilt)),
-                "azimuth": max(0.0, min(359.0, a.azimuth)),
+                "azimuth": max(-180.0, min(180.0, a.azimuth)),
             }
             if a.panel_count is not None:
                 entry["panel_count"] = max(0, int(a.panel_count))
@@ -194,11 +194,13 @@ async def save_solar_config(req: SolarConfigRequest):
             arrays.append(entry)
     else:
         # Legacy flat format — wrap as a single array.
+        # Clamp to the same valid ranges as the multi-array branch so both
+        # paths store consistent values (tilt 0..90, signed azimuth -180..180).
         arrays = [{
             "name": "Main Array",
-            "capacity_kw": float(req.capacity_kw or 0),
-            "tilt": float(req.tilt),
-            "azimuth": float(req.azimuth),
+            "capacity_kw": max(float(req.capacity_kw or 0), 0.0),
+            "tilt": max(0.0, min(90.0, float(req.tilt))),
+            "azimuth": max(-180.0, min(180.0, float(req.azimuth))),
         }]
 
     total_capacity = sum(a["capacity_kw"] for a in arrays)
@@ -759,12 +761,33 @@ class TariffPeriod(BaseModel):
     end_hour: int = 24            # 0-24 (may wrap past midnight if < start_hour)
     days: list[int] = [0, 1, 2, 3, 4, 5, 6]  # 0=Mon .. 6=Sun
 
+    @field_validator("start_hour", "end_hour")
+    @classmethod
+    def _validate_hour(cls, v: int) -> int:
+        if not (0 <= v <= 24):
+            raise ValueError("start_hour and end_hour must be between 0 and 24")
+        return v
+
+    @field_validator("days")
+    @classmethod
+    def _validate_days(cls, v: list[int]) -> list[int]:
+        for d in v:
+            if not (0 <= d <= 6):
+                raise ValueError("days must be integers between 0 (Mon) and 6 (Sun)")
+        return v
+
 
 class TariffConfig(BaseModel):
     rate_type: str = "tou"        # "flat" | "tou"
     utility_name: Optional[str] = ""
     plan_name: Optional[str] = ""
     periods: list[TariffPeriod] = []
+
+    @model_validator(mode="after")
+    def _validate_tou_has_periods(self) -> "TariffConfig":
+        if self.rate_type == "tou" and not self.periods:
+            raise ValueError("rate_type 'tou' requires at least one rate period")
+        return self
 
 
 @router.get("/tariff")
